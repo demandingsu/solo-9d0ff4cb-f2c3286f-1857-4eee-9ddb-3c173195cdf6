@@ -259,3 +259,29 @@ class RecordingIn(_FlexibleModel):
         if self.recorded_end <= self.recorded_start:
             raise ValueError("实录时段必须满足 start < end")
         return self
+
+
+# ---------------------------------------------------------------------------
+# 交接包发布
+# ---------------------------------------------------------------------------
+
+class HandoffPublishIn(_FlexibleModel):
+    """发布 / 选定交接包时的可选备注；没有请求体也可以。"""
+
+    film_id: Optional[int] = Field(
+        default=None,
+        validation_alias=AliasChoices("film_id", "filmId", "film"),
+    )
+    note: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("note", "comment", "remark", "message"),
+    )
+    published_by: Optional[str] = Field(
+        default=None,
+        validation_alias=AliasChoices("published_by", "editor", "operator"),
+    )
+
+    def normalized_note(self) -> Optional[str]:
+        parts = [self.note, f"by={self.published_by}" if self.published_by else None]
+        text = " | ".join(p for p in parts if p)
+        return text[:500] or None

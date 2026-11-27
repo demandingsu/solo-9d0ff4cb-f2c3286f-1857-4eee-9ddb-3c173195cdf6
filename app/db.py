@@ -42,6 +42,15 @@ CREATE TABLE IF NOT EXISTS segments (
     recorded_end     INTEGER,
     record_status    TEXT    NOT NULL DEFAULT 'unrecorded',
     unschedule_reason TEXT,
+    -- 每次成功提交实录都会 +1；当前 WAV 只属于“这一次”实录，
+    -- 未附新 WAV 的再次提交会把下列 wav_* 清空（不沿用上一 take 的文件）。
+    recording_revision INTEGER NOT NULL DEFAULT 0,
+    wav_relpath      TEXT,
+    wav_sha256       TEXT,
+    wav_duration_sec REAL,
+    wav_size_bytes   INTEGER,
+    wav_filename     TEXT,
+    wav_updated_at   TEXT,
     created_at       TEXT    NOT NULL DEFAULT (datetime('now')),
     updated_at       TEXT    NOT NULL DEFAULT (datetime('now')),
     UNIQUE (film_id, order_index)
@@ -60,7 +69,42 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
     created_at        TEXT    NOT NULL DEFAULT (datetime('now'))
 );
 CREATE INDEX IF NOT EXISTS idx_runs_film ON schedule_runs(film_id, id);
+
+-- 交接包发布尝试：selected（已选定材料）-> ready（打包校验通过并发布）
+-- 或 rejected（选定后材料生变，本次发布退回）。ready 包的 ZIP 不可变，
+-- 始终保留；“上次成功发布的包”= 最近一条 status='ready'。
+CREATE TABLE IF NOT EXISTS handoff_packages (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    film_id         INTEGER NOT NULL REFERENCES films(id) ON DELETE CASCADE,
+    package_no      INTEGER NOT NULL,
+    status          TEXT    NOT NULL DEFAULT 'selected',
+    trigger_reason  TEXT    NOT NULL DEFAULT 'publish',
+    note            TEXT,
+    fingerprint     TEXT    NOT NULL,
+    selection_json  TEXT    NOT NULL,
+    manifest_json   TEXT,
+    error_json      TEXT,
+    zip_relpath     TEXT,
+    zip_sha256      TEXT,
+    zip_size_bytes  INTEGER,
+    created_at      TEXT    NOT NULL DEFAULT (datetime('now')),
+    finalized_at    TEXT,
+    UNIQUE (film_id, package_no)
+);
+CREATE INDEX IF NOT EXISTS idx_handoff_film ON handoff_packages(film_id, id);
 """
+
+# 旧库（v1）平滑升级：CREATE TABLE IF NOT EXISTS 不会给已存在的 segments 加列，
+# 因此逐列检查并 ALTER TABLE ADD COLUMN。
+_SEGMENT_ADDED_COLUMNS: dict[str, str] = {
+    "recording_revision": "INTEGER NOT NULL DEFAULT 0",
+    "wav_relpath": "TEXT",
+    "wav_sha256": "TEXT",
+    "wav_duration_sec": "REAL",
+    "wav_size_bytes": "INTEGER",
+    "wav_filename": "TEXT",
+    "wav_updated_at": "TEXT",
+}
 
 VALID_RECORD_STATUSES = {"unrecorded", "locked", "pending_rerecord"}
 
@@ -81,10 +125,19 @@ def connect(db_path: str) -> sqlite3.Connection:
     return conn
 
 
+def _migrate(conn: sqlite3.Connection) -> None:
+    """对 v1 旧库做幂等加列；新库 SCHEMA 已含全部列，这里不会重复添加。"""
+    existing = {r["name"] for r in conn.execute("PRAGMA table_info(segments)").fetchall()}
+    for name, ddl in _SEGMENT_ADDED_COLUMNS.items():
+        if name not in existing:
+            conn.execute(f"ALTER TABLE segments ADD COLUMN {name} {ddl}")
+
+
 def init_db(db_path: str) -> None:
     conn = connect(db_path)
     try:
         conn.executescript(SCHEMA)
+        _migrate(conn)
         conn.commit()
     finally:
         conn.close()
@@ -147,6 +200,20 @@ def segment_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     else:
         status = "unscheduled"
 
+    # v2 列在 init_db 迁移后必然存在；用 keys() 再防御一次极端调用。
+    row_keys = set(row.keys())
+    wav_sha = row["wav_sha256"] if "wav_sha256" in row_keys else None
+    revision = row["recording_revision"] if "recording_revision" in row_keys else 0
+    wav: Optional[dict[str, Any]] = None
+    if wav_sha:
+        wav = {
+            "sha256": wav_sha,
+            "duration_seconds": row["wav_duration_sec"],
+            "size_bytes": row["wav_size_bytes"],
+            "original_filename": row["wav_filename"],
+            "download_url": f"/segments/{row['id']}/recording/wav",
+        }
+
     return {
         "id": row["id"],
         "film_id": row["film_id"],
@@ -165,6 +232,12 @@ def segment_to_dict(row: sqlite3.Row) -> dict[str, Any]:
         # 实录时段
         "recorded_start": row["recorded_start"],
         "recorded_end": row["recorded_end"],
+        # 第几次提交的当前实录（每次成功提交 +1）
+        "recording_revision": revision,
+        # 本次实录附带的 PCM WAV（未附 / 再次提交未带新文件时为 null）
+        "wav": wav,
+        "has_wav": wav is not None,
+        "wav_download_url": wav["download_url"] if wav else None,
         # 正交状态
         "record_status": record_status,
         "schedule_status": "scheduled" if is_scheduled else "unscheduled",

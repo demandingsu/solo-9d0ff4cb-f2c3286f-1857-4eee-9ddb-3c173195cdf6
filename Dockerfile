@@ -4,6 +4,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     AD_DB_PATH=/data/ad_scheduler.db \
+    AD_MEDIA_DIR=/data/media \
     PORT=8000
 
 WORKDIR /app
@@ -15,7 +16,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # 再拷源码
 COPY app ./app
 
-RUN mkdir -p /data \
+RUN mkdir -p /data/media/wavs /data/media/packages \
     && useradd --create-home --uid 10001 appuser \
     && chown -R appuser:appuser /data /app
 USER appuser

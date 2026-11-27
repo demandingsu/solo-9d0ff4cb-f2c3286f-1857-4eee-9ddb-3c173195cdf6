@@ -13,6 +13,7 @@ from typing import Any, Optional
 
 from .db import dialogue_to_dict, segment_to_dict
 from .scheduler import ScheduleCandidate, schedule_segments
+from .wavutil import WavValidationError, read_pcm_wav
 
 
 MAX_SEGMENTS = 20
@@ -451,8 +452,27 @@ def run_scheduling(conn: sqlite3.Connection, film_id: int, trigger: str = "manua
 # ---------------------------------------------------------------------------
 
 def submit_recording(
-    conn: sqlite3.Connection, segment_id: int, start: int, end: int
+    conn: sqlite3.Connection,
+    segment_id: int,
+    start: int,
+    end: int,
+    *,
+    wav_bytes: Optional[bytes] = None,
+    wav_filename: Optional[str] = None,
+    media: Any = None,
 ) -> dict[str, Any]:
+    """提交一次实录。
+
+    锁定口径与 v1 完全一致：``[start, end)`` 必须与当前排期逐秒相等。
+
+    WAV 规则（全部校验通过后才写库 / 替换文件指针，因此任何校验失败都会
+    保留原实录区间、锁定状态与原 WAV）：
+
+    * 附了文件就必须是 PCM WAV，且时长等于 ``end - start``；
+    * 每次成功提交都是一次新的 take：``recording_revision + 1``；
+    * 本次没附新 WAV 时，当前 take 的 wav_* 指针一律置空，
+      **绝不沿用上一 take 的文件**（即使新旧区间逐秒相同）。
+    """
     seg = get_segment_or_404(conn, segment_id)
 
     if seg["scheduled_start"] is None or seg["scheduled_end"] is None:
@@ -476,20 +496,97 @@ def submit_recording(
             },
         )
 
+    # ---- 先完整校验 WAV（此时尚未做任何 UPDATE，旧实录/旧文件原样保留）----
+    wav_relpath: Optional[str] = None
+    wav_sha: Optional[str] = None
+    wav_duration: Optional[float] = None
+    wav_size: Optional[int] = None
+    safe_name: Optional[str] = None
+
+    if wav_bytes is not None:
+        try:
+            info = read_pcm_wav(wav_bytes)
+        except WavValidationError as exc:
+            raise DomainError(422, exc.code, exc.message, exc.extra) from exc
+
+        expected_wav_seconds = end - start
+        if not info.duration_matches(expected_wav_seconds):
+            raise DomainError(
+                422,
+                "wav_duration_mismatch",
+                f"WAV 时长 {info.duration_sec:.3f}s 与实录时长 "
+                f"{expected_wav_seconds}s（[{start},{end})）不一致",
+                {
+                    "segment_id": segment_id,
+                    "expected_duration_seconds": expected_wav_seconds,
+                    "actual_duration_seconds": round(info.duration_sec, 3),
+                    "tolerance_seconds": 0.1,
+                },
+            )
+
+        if media is None:  # 防御：正常路由一定会注入 MediaStore
+            raise DomainError(500, "media_store_unavailable", "文件存储未配置")
+        wav_relpath, wav_sha, wav_size = media.store_wav(wav_bytes)
+        wav_duration = info.duration_sec
+        raw_name = (wav_filename or "").strip()
+        if raw_name:
+            # 只保留文件名部分，防止客户端传路径。
+            safe_name = raw_name.replace("\\", "/").split("/")[-1][:200] or None
+
     # 完全一致 -> 锁定。若此前是待补录，说明补录合格，清掉保留的原时段。
+    # 注意：未附新 WAV 时 wav_* 显式写 NULL，不保留旧 take 的文件指针。
     conn.execute(
         """
         UPDATE segments
            SET record_status = 'locked',
                recorded_start = ?, recorded_end = ?,
                original_start = NULL, original_end = NULL,
+               recording_revision = recording_revision + 1,
+               wav_relpath = ?, wav_sha256 = ?, wav_duration_sec = ?,
+               wav_size_bytes = ?, wav_filename = ?,
+               wav_updated_at = CASE WHEN ? IS NULL THEN NULL
+                                     ELSE datetime('now') END,
                updated_at = datetime('now')
          WHERE id = ?
         """,
-        (start, end, segment_id),
+        (
+            start,
+            end,
+            wav_relpath,
+            wav_sha,
+            wav_duration,
+            wav_size,
+            safe_name,
+            wav_sha,  # 仅用于判断 wav_updated_at
+            segment_id,
+        ),
     )
     row = get_segment_or_404(conn, segment_id)
-    return {"locked": True, "segment": segment_to_dict(row)}
+    return {"locked": True, "wav_attached": wav_sha is not None, "segment": segment_to_dict(row)}
+
+
+def get_current_wav_file(conn: sqlite3.Connection, segment_id: int, media: Any) -> tuple[sqlite3.Row, Any, str]:
+    """返回 (segment 行, WAV 绝对路径, 下载文件名)；不存在时抛对应 DomainError。"""
+    seg = get_segment_or_404(conn, segment_id)
+    keys = set(seg.keys())
+    rel = seg["wav_relpath"] if "wav_relpath" in keys else None
+    if not rel or not seg["wav_sha256"]:
+        raise DomainError(
+            404,
+            "wav_not_attached",
+            "该段当前实录没有 WAV：可能提交时未附文件，或下一次提交未带新 WAV 后旧文件关联已解除",
+            {"segment_id": segment_id},
+        )
+    path = media.wav_abs_path(rel)
+    if not path.is_file():
+        raise DomainError(
+            410,
+            "wav_file_missing",
+            "该段实录的 WAV 元数据存在，但存储中的文件已丢失",
+            {"segment_id": segment_id, "wav_sha256": seg["wav_sha256"]},
+        )
+    download_name = f"seg{segment_id}_{seg['recorded_start']}-{seg['recorded_end']}.wav"
+    return seg, path, download_name
 
 
 # ---------------------------------------------------------------------------
@@ -532,7 +629,7 @@ def film_detail(conn: sqlite3.Connection, film_id: int) -> dict[str, Any]:
     film = get_film_or_404(conn, film_id)
     dialogues = [dialogue_to_dict(r) for r in list_dialogues(conn, film_id)]
     segments = [segment_to_dict(r) for r in list_segments(conn, film_id)]
-    return {
+    detail = {
         "id": film["id"],
         "title": film["title"],
         "duration": film["duration"],
@@ -542,6 +639,26 @@ def film_detail(conn: sqlite3.Connection, film_id: int) -> dict[str, Any]:
         "segments": segments,
         "stats": _stats(segments),
     }
+    # 交接就绪摘要（懒导入避免与 handoff -> services 的导入形成环）。
+    # 不做磁盘文件检查，只依据 DB 指针给出可发布性与最近成功包。
+    from . import handoff as _handoff
+
+    evaluation = _handoff.evaluate_handoff(conn, film_id, None)
+    latest = _handoff.latest_ready_row(conn, film_id)
+    detail["handoff"] = {
+        "ready_to_publish": evaluation["complete"],
+        "missing": evaluation["missing"],
+        "publish_url": f"/films/{film_id}/handoff-packages",
+        "mixer_download_url": (
+            f"/films/{film_id}/handoff/download" if latest is not None else None
+        ),
+        "latest_package": (
+            {"id": latest["id"], "package_no": latest["package_no"]}
+            if latest is not None
+            else None
+        ),
+    }
+    return detail
 
 
 def schedule_view(conn: sqlite3.Connection, film_id: int) -> dict[str, Any]:

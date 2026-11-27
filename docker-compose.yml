@@ -10,6 +10,8 @@ services:
     environment:
       # 容器内 SQLite 文件路径（挂到命名卷，重启不丢）
       AD_DB_PATH: /data/ad_scheduler.db
+      # 实录 WAV 与交接 ZIP 的存储目录（同一个命名卷，重启不丢）
+      AD_MEDIA_DIR: /data/media
       PORT: "8000"
     volumes:
       - ad-scheduler-data:/data
