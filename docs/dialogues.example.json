@@ -1,0 +1,7 @@
+{
+  "dialogues": [
+    {"start": 10, "end": 16, "speaker": "旁白", "text": "片头旁白"},
+    {"start": 22, "end": 27, "speaker": "配角", "text": "补标对白（新增）"},
+    {"start": 60, "end": 68, "speaker": "主角", "text": "关键对白"}
+  ]
+}
